@@ -1,0 +1,21 @@
+spring:
+  application:
+    name: POC-benchmark-service
+
+server:
+  port: 8081
+
+benchmark:
+  api:
+    rest-url: http://localhost:8080
+    grpc-host: localhost
+    grpc-port: 9090
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    prometheus:
+      enabled: true
