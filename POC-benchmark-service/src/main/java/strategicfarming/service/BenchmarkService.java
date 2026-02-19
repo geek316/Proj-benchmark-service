@@ -1,7 +1,7 @@
 package strategicfarming.service;
 
 import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.Timer;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import strategicfarming.client.GrpcApiClient;
 import strategicfarming.client.RestApiClient;
@@ -11,9 +11,8 @@ import strategicfarming.grpc.Product;
 import strategicfarming.grpc.ProductBatchRequest;
 
 import java.math.BigDecimal;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 @Service
@@ -22,6 +21,9 @@ public class BenchmarkService {
     private final RestApiClient restClient;
     private final GrpcApiClient grpcClient;
     private final MeterRegistry meterRegistry;
+    private final List<Integer> batchSizes =
+            List.of(50, 100, 200, 300, 400, 500, 800, 1000);
+    private int currentIndex = 0;
 
     public BenchmarkService(
             RestApiClient restClient,
@@ -32,33 +34,29 @@ public class BenchmarkService {
         this.meterRegistry = meterRegistry;
     }
 
-    public void runBatchBenchmarks() {
+    @Scheduled(fixedDelay = 3000)
+    public void runCyclicBenchmark() {
 
-        List<Integer> batchSizes =
-                List.of(1, 5, 10, 50, 100, 500, 1000, 5000, 10000);
+        int size = batchSizes.get(currentIndex);
 
-        System.out.println("Batch | REST(µs) | gRPC(µs) | Faster | Winner");
-        System.out.println("---------------------------------------------");
+        ProductBatchRequestDTO restReq = buildRestBatchRequest(size);
+        ProductBatchRequest grpcReq = buildGrpcBatchRequest(size);
 
-        for (Integer size : batchSizes) {
+        warmup(restReq, grpcReq);
 
-            ProductBatchRequestDTO restReq =
-                    buildRestBatchRequest(size);
+        long restTime = executeRestLoad(restReq, size);
+        long grpcTime = executeGrpcLoad(grpcReq, size);
+        double ratio = grpcTime == 0 ? 0 : (double) restTime / grpcTime;
+        String winner = restTime < grpcTime ? "REST" : "gRPC";
 
-            ProductBatchRequest grpcReq =
-                    buildGrpcBatchRequest(size);
+        System.out.printf(
+                "Batch=%5d | REST=%8d µs | gRPC=%8d µs | Ratio=%5.2fx | Winner=%s%n",
+                size, restTime, grpcTime, ratio, winner
+        );
 
-            warmup(restReq, grpcReq, size);
 
-            long restTime = percentile95Rest(restReq, size);
-            long grpcTime = percentile95Grpc(grpcReq, size);
-            double ratio = grpcTime == 0 ? 0 : (double) restTime / grpcTime;
-            String winner = restTime < grpcTime ? "REST" : "gRPC";
+        currentIndex = (currentIndex + 1) % batchSizes.size();
 
-            System.out.printf("%5d | %8d | %8d | %6.2fx | %s%n",
-                    size, restTime, grpcTime, ratio, winner);
-
-        }
     }
 
     private ProductBatchRequestDTO buildRestBatchRequest(int size) {
@@ -102,69 +100,69 @@ public class BenchmarkService {
 
     private void warmup(
             ProductBatchRequestDTO restReq,
-            ProductBatchRequest grpcReq, Integer size) {
+            ProductBatchRequest grpcReq) {
 
-        for (int i = 0; i < 2; i++) {
-            testRest(restReq, size);
-            testGrpc(grpcReq, size);
+        for (int i = 0; i < 5; i++) {
+            callRest(restReq);
+            callGrpc(grpcReq);
         }
     }
 
-    private long percentile95Rest(ProductBatchRequestDTO req, int size) {
-        List<Long> times = new ArrayList<>();
-
-        for (int i = 0; i < 20; i++) {
-            times.add(testRest(req, size));
-        }
-
-        Collections.sort(times);
-        return times.get((int)(times.size() * 0.95));
+    private long callRest(ProductBatchRequestDTO req) {
+        long start = System.nanoTime();
+        restClient.processProducts(req);
+        return System.nanoTime() - start;
     }
 
-    private long percentile95Grpc(ProductBatchRequest req, int size) {
-        List<Long> times = new ArrayList<>();
 
-        for (int i = 0; i < 20; i++) {
-            times.add(testGrpc(req, size));
-        }
+    private long callGrpc(ProductBatchRequest req) {
+        long start = System.nanoTime();
+        grpcClient.processProducts(req);
+        return System.nanoTime() - start;
+    }
 
-        Collections.sort(times);
-        return times.get((int)(times.size() * 0.95));
+
+    private long executeRestLoad(ProductBatchRequestDTO req, int size) {
+        return (long) IntStream.range(0, 30)
+                .mapToLong(i -> testRest(req, size))
+                .average()
+                .orElse(0);
+    }
+
+    private long executeGrpcLoad(ProductBatchRequest req, int size) {
+        return (long) IntStream.range(0, 30)
+                .mapToLong(i -> testGrpc(req, size))
+                .average()
+                .orElse(0);
     }
 
 
     public long testRest(ProductBatchRequestDTO req, int batchSize) {
 
-        Timer.Sample sample = Timer.start(meterRegistry);
-
         long start = System.nanoTime();
         restClient.processProducts(req);
         long duration = System.nanoTime() - start;
 
-        sample.stop(
-                Timer.builder("benchmark.latency")
-                        .tag("protocol", "rest")
-                        .tag("batch", String.valueOf(batchSize))
-                        .register(meterRegistry)
-        );
+        meterRegistry.timer(
+                "benchmark.latency",
+                "protocol", "rest",
+                "batch", String.valueOf(batchSize)
+        ).record(duration, TimeUnit.NANOSECONDS);
 
         return duration / 1_000; // microseconds
     }
 
     public long testGrpc(ProductBatchRequest req, int batchSize) {
 
-        Timer.Sample sample = Timer.start(meterRegistry);
-
         long start = System.nanoTime();
         grpcClient.processProducts(req);
         long duration = System.nanoTime() - start;
 
-        sample.stop(
-                Timer.builder("benchmark.latency")
-                        .tag("protocol", "grpc")
-                        .tag("batch", String.valueOf(batchSize))
-                        .register(meterRegistry)
-        );
+        meterRegistry.timer(
+                "benchmark.latency",
+                "protocol", "grpc",
+                "batch", String.valueOf(batchSize)
+        ).record(duration, TimeUnit.NANOSECONDS);
 
         return duration / 1_000;
     }

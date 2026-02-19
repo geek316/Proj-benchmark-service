@@ -15,6 +15,6 @@ public class BenchmarkRunner implements CommandLineRunner {
 
     @Override
     public void run(String... args) {
-        benchmarkService.runBatchBenchmarks();
+        benchmarkService.runCyclicBenchmark();
     }
 }
